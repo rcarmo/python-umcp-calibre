@@ -49,6 +49,7 @@ runtime-test: init
 		export CALIBRE_CONFIG_DIRECTORY="$(RUN_DIR)/calibre-config" QT_QPA_PLATFORM=offscreen; \
 		"$(CALIBRE_RUNTIME_ROOT)/calibre-debug" -e tests/calibre_9_15_native_history_integration.py; \
 		"$(CALIBRE_RUNTIME_ROOT)/calibre-debug" -e tests/calibre_9_15_runtime_integration.py; \
+		"$(CALIBRE_RUNTIME_ROOT)/calibre-debug" -e tests/calibre_9_15_contention_integration.py; \
 		sh tests/calibre_9_15_content_server_integration.sh
 
 build: init

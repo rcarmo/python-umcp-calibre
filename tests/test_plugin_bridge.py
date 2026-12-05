@@ -63,6 +63,7 @@ class CalibreCloneOnlyMetadata(FakeMetadata):
 
 class FakeNewApi:
     def __init__(self, db):
+        self.write_lock = threading.RLock()
         self.db = db
         self.format_data = {
             1: {"EPUB": b"old epub", "PDF": b"old pdf"},

@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 
 BRIDGE_VERSION = PLUGIN_VERSION_STRING
 SCHEMA_VERSION = 2
-TOOLSET_VERSION = 10
+TOOLSET_VERSION = 11
 SUPPORTED_CALIBRE_MUTATION_VERSION = (9, 15, 0)
 MAX_MUTATION_BATCH = 100
 SUPPORTED_STAGED_IMPORT_FORMATS = frozenset({"AZW3", "CBR", "CBZ", "DOCX", "EPUB", "FB2", "HTML", "KEPUB", "MOBI", "ODT", "PDF", "PRC", "RTF", "TXT"})
@@ -137,6 +137,8 @@ class CalibreRpcBridge:
         scheduled_news_disabled=(),
         scheduled_news_disabled_save_adapter=None,
         task_history_path=None,
+        request_receipt_path=None,
+        dispatch_timeout=10,
     ):
         self.gui = gui
         self.token = token
@@ -178,6 +180,15 @@ class CalibreRpcBridge:
         self._cancelled_before_start: set[str] = set()
         self._records_lock = threading.RLock()
         self._closed = False
+        self.dispatch_timeout = dispatch_timeout
+        from .request_receipts import RequestReceipts
+        if request_receipt_path is None:
+            try:
+                from calibre.constants import config_dir
+                request_receipt_path = str(Path(config_dir) / "calibre-umcp-requests.sqlite")
+            except ImportError:
+                pass
+        self.request_receipts = RequestReceipts(request_receipt_path)
         from .task_history import TaskHistory
         if task_history_path is None:
             try:
@@ -210,18 +221,49 @@ class CalibreRpcBridge:
 
     def _execute_on_gui(self, method: str, params: dict[str, Any], reply: queue.Queue) -> None:
         try:
-            reply.put((True, self.dispatch(method, params)))
+            response = (True, self.dispatch(method, params))
         except BridgeMethodError as exc:
-            reply.put((False, {"code": exc.code, "message": exc.message}))
-        except Exception as exc:  # Calibre exceptions are not JSON serializable
-            reply.put((False, {"code": "CALIBRE_OPERATION_FAILED", "message": f"{type(exc).__name__}: {exc}"}))
+            response = (False, {"code": exc.code, "message": exc.message})
+        except Exception as exc:
+            response = (False, {"code": "CALIBRE_OPERATION_FAILED", "message": f"{type(exc).__name__}: {exc}"})
+        key = params.get("request_id")
+        if key:
+            try:
+                self.request_receipts.finish(key, response)
+            except Exception:
+                response = (False, {"code": "REQUEST_RECEIPT_UNAVAILABLE", "message": "Outcome requires reconciliation; do not use a new request_id"})
+        reply.put(response)
 
     def call_serialized(self, method: str, params: dict[str, Any]) -> Any:
         if self._closed:
             raise BridgeMethodError("BRIDGE_SHUTTING_DOWN", "Calibre µMCP bridge is shutting down")
+        params = dict(params)
+        key = params.get("request_id")
+        if key not in (None, ""):
+            if method not in {"copy_books_to_library", "move_books_to_library"}:
+                raise BridgeMethodError("POLICY_DENIED", "request_id is supported for library copy/move only")
+            if not isinstance(key, str) or not key.isascii() or not 1 <= len(key) <= 128 or not all(c.isalnum() or c in "-_.:" for c in key):
+                raise BridgeMethodError("POLICY_DENIED", "request_id must be 1–128 ASCII identifier characters")
+            try:
+                fresh, response = self.request_receipts.claim(key, method, params)
+            except ValueError as exc:
+                raise BridgeMethodError("REQUEST_ID_CONFLICT", "request_id was already used for different arguments") from exc
+            except Exception as exc:
+                raise BridgeMethodError("REQUEST_RECEIPT_UNAVAILABLE", "Mutation not dispatched: admission receipt could not be stored") from exc
+            if not fresh:
+                if response is None:
+                    raise BridgeMethodError("REQUEST_OUTCOME_PENDING", "Admission retained; reconcile or retry the same request_id, never a new one")
+                return self._reply_payload(*response)
         reply: queue.Queue = queue.Queue(maxsize=1)
         self.jobs.put((method, params, reply))
-        ok, payload = reply.get(timeout=600)
+        try:
+            ok, payload = reply.get(timeout=self.dispatch_timeout)
+        except queue.Empty as exc:
+            raise BridgeMethodError("GUI_DISPATCH_PENDING", "Qt dispatch has not replied; operation may still execute. Retry the same request_id or reconcile jobs before an unkeyed retry") from exc
+        return self._reply_payload(ok, payload)
+
+    @staticmethod
+    def _reply_payload(ok, payload):
         if not ok:
             if isinstance(payload, dict):
                 raise BridgeMethodError(str(payload.get("code") or "CALIBRE_OPERATION_FAILED"), str(payload.get("message") or "Operation failed"))
@@ -329,6 +371,10 @@ class CalibreRpcBridge:
             "copy_books_to_library", "move_books_to_library", "save_book_to_disk", "email_book",
         }:
             self._require_active_guards(params)
+            # Copy workers share Calibre's cache with native backup/annotations.
+            # Do not overlap a second bridge mutation or import with that worker.
+            if self._copy_context:
+                raise BridgeMethodError("ACTIVE_JOB_CONFLICT", "A library copy/move is still active; reconcile its job before another mutation")
         if method in {"list_native_tasks", "get_native_task", "get_native_task_log"}:
             return self._native_tasks(method, params)
         if method == "ping":
@@ -2587,17 +2633,26 @@ class CalibreRpcBridge:
             )
         try:
             from calibre.db.copy_to_library import copy_one_book
-            from calibre.db.legacy import LibraryDatabase
         except ImportError as exc:
             raise BridgeMethodError(
                 "UNSUPPORTED_BY_CALIBRE_VERSION",
-                "Calibre's independent library copy APIs are unavailable",
+                "Calibre's library copy APIs are unavailable",
             ) from exc
-        source_db = destination_db = None
         copied: list[dict[str, Any]] = []
+        source_snapshots = {}
         try:
-            source_db = LibraryDatabase(source_path, is_second_db=True)
-            destination_db = LibraryDatabase(destination_path, is_second_db=True)
+            # Native Copy To Library shares the current cache and library broker.
+            # Never open or close a second handle to the GUI source database.
+            source_db = self.gui.current_db
+            if Path(source_db.library_path).resolve() != Path(source_path).resolve():
+                raise BridgeMethodError("ACTIVE_LIBRARY_MISMATCH", "Source library changed before worker start")
+            broker = getattr(self.gui, "library_broker", None)
+            getter = getattr(broker, "get_library", None)
+            if not callable(getter):
+                raise BridgeMethodError("UNSUPPORTED_BY_CALIBRE_VERSION", "Calibre library broker is unavailable")
+            destination_db = getter(destination_path)
+            if destination_db is None:
+                raise BridgeMethodError("DESTINATION_UNAVAILABLE", "Library broker did not return destination")
             source_api, destination_api = source_db.new_api, destination_db.new_api
             total = len(book_ids)
             for position, book_id in enumerate(book_ids, 1):
@@ -2608,6 +2663,7 @@ class CalibreRpcBridge:
                     if not source_api.has_id(book_id):
                         raise BridgeMethodError("BOOK_NOT_FOUND", f"Source book {book_id} no longer exists")
                     expected = self._copy_snapshot(source_api, book_id)
+                    source_snapshots[str(book_id)] = {key: value for key, value in expected.items() if key != "metadata"}
                     self._check_custom_column_compatibility(source_api, destination_api, expected["metadata"])
                     identical = set(destination_api.find_identical_books(expected["metadata"]))
                     if duplicate_policy in {"reject", "skip"} and identical:
@@ -2672,14 +2728,11 @@ class CalibreRpcBridge:
                     code = exc.code if isinstance(exc, BridgeMethodError) else "PARTIAL_COPY"
                     return {"ok": False, "code": code, "message": str(exc), "copied": copied, "failed_book_id": book_id}
             notifications.put((1.0, "Destination verification complete"))
-            return {"ok": True, "copied": copied}
+            return {"ok": True, "copied": copied, "source_snapshots": source_snapshots}
         finally:
-            for database in (destination_db, source_db):
-                if database is not None:
-                    try:
-                        database.close()
-                    except Exception:
-                        pass
+            # Broker-owned databases can be used by backup and the content server.
+            # Their lifecycle belongs to Calibre, not this job.
+            pass
 
     def _copy_books_to_library(self, params: dict[str, Any], *, move: bool) -> dict[str, Any]:
         try:
@@ -2864,7 +2917,12 @@ class CalibreRpcBridge:
                 missing = sorted(book_id for book_id in context["book_ids"] if not api.has_id(book_id))
                 if missing:
                     raise BridgeMethodError("PARTIAL_COPY", f"Source changed before move deletion: {missing}")
-                api.remove_books(set(context["book_ids"]), permanent=False)
+                with api.write_lock:
+                    for book_id, expected in result.get("source_snapshots", {}).items():
+                        actual = self._copy_snapshot(api, int(book_id))
+                        if any(actual[key] != value for key, value in expected.items()):
+                            raise BridgeMethodError("PARTIAL_COPY", "Source changed after copy verification; source retained")
+                    api.remove_books(set(context["book_ids"]), permanent=False)
                 remaining = sorted(book_id for book_id in context["book_ids"] if api.has_id(book_id))
                 if remaining:
                     raise BridgeMethodError("PARTIAL_COPY", f"Destination verified but source trash operation was incomplete: {remaining}")
