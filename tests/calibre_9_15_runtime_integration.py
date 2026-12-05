@@ -26,6 +26,7 @@ from calibre.constants import numeric_version
 from calibre.db.legacy import LibraryDatabase
 from calibre.ebooks.metadata.book.base import Metadata
 from calibre_umcp_plugin.bridge import CalibreRpcBridge
+from calibre.srv.library_broker import GuiLibraryBroker
 
 
 def require(condition, detail):
@@ -97,8 +98,9 @@ try:
     )
     source_hashes = {fmt: source.new_api.format_hash(book_id, fmt) for fmt in ("EPUB", "PDF")}
 
+    broker = GuiLibraryBroker(source)
     bridge = CalibreRpcBridge(
-        SimpleNamespace(current_db=source),
+        SimpleNamespace(current_db=source, library_broker=broker),
         export_roots=(str(export_path),),
         destination_libraries=(str(destination_path),),
     )
@@ -114,7 +116,7 @@ try:
     require(copied["ok"] and len(copied["copied"]) == 1, copied)
 
     copied_id = copied["copied"][0]["destination_book_id"]
-    copied_db = LibraryDatabase(str(destination_path), is_second_db=True)
+    copied_db = broker.get_library(str(destination_path))
     try:
         actual = copied_db.new_api.get_metadata(copied_id, get_cover=True, cover_as_data=True)
         require(actual.title == "Fixture Book", f"Unexpected title: {actual.title!r}")
@@ -127,11 +129,11 @@ try:
             actual_hash = copied_db.new_api.format_hash(copied_id, fmt)
             require(actual_hash == source_hashes[fmt], (fmt, actual_hash, source_hashes[fmt]))
     finally:
-        copied_db.close()
+        pass  # Broker owns destination lifecycle
 
     alternate_epub = fixture_path / "alternate.epub"
     shutil.copy2(CALIBRE_ROOT / "resources" / "quick_start" / "ita.epub", alternate_epub)
-    copied_db = LibraryDatabase(str(destination_path), is_second_db=True)
+    copied_db = broker.get_library(str(destination_path))
     try:
         copied_db.new_api.remove_formats({copied_id: {"PDF"}})
         require(
@@ -143,7 +145,7 @@ try:
         alternate_hash = copied_db.new_api.format_hash(copied_id, "EPUB")
         require(alternate_hash != source_hashes["EPUB"], "Alternate EPUB hash unexpectedly matches")
     finally:
-        copied_db.close()
+        pass  # Broker owns destination lifecycle
 
     progress("native merge_missing")
     merged = bridge._copy_library_worker(
@@ -155,12 +157,12 @@ try:
         **worker_args,
     )
     require(merged["ok"], merged)
-    copied_db = LibraryDatabase(str(destination_path), is_second_db=True)
+    copied_db = broker.get_library(str(destination_path))
     try:
         require(copied_db.new_api.format_hash(copied_id, "EPUB") == alternate_hash, "merge_missing replaced EPUB")
         require(copied_db.new_api.format_hash(copied_id, "PDF") == source_hashes["PDF"], "merge_missing omitted PDF")
     finally:
-        copied_db.close()
+        pass  # Broker owns destination lifecycle
 
     progress("native replace")
     replaced = bridge._copy_library_worker(
@@ -172,11 +174,11 @@ try:
         **worker_args,
     )
     require(replaced["ok"], replaced)
-    copied_db = LibraryDatabase(str(destination_path), is_second_db=True)
+    copied_db = broker.get_library(str(destination_path))
     try:
         require(copied_db.new_api.format_hash(copied_id, "EPUB") == source_hashes["EPUB"], "replace kept stale EPUB")
     finally:
-        copied_db.close()
+        pass  # Broker owns destination lifecycle
 
     progress("native save to disk")
     exported = bridge._save_disk_worker(
@@ -273,6 +275,8 @@ try:
         )
     )
 finally:
+    if 'broker' in globals():
+        broker.close()
     if source is not None:
         source.close()
     shutil.rmtree(root, ignore_errors=True)

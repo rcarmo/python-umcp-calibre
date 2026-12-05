@@ -4,6 +4,10 @@ Calibre keeps its database, caches and filesystem state in the GUI process. `pyt
 
 Version 0.3.5 adds persistent, redacted native task history, including scheduled downloads and automatic email jobs. It provides the released plugin and an older read-only compatibility server. Mutations are tested against exactly Calibre 9.15.0; the plugin hides them on every other Calibre version.
 
+## Proposed release 0.3.6 — not deployed
+
+Copy/move uses Calibre's current cache and library broker rather than extra source/destination handles. Optional durable `request_id` prevents duplicate admission after ambiguous client timeouts: retry the same ID with identical arguments and poll its original job. Unkeyed clients still require reconciliation before retry. Qt stalls return `GUI_DISPATCH_PENDING` without cancelling queued work. See [contention prevention and test limits](docs/contention-prevention-20261205.md). Production changes require separate approval.
+
 ## Process boundaries
 
 | Component | Location | Interface | Library access |

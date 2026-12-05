@@ -769,6 +769,7 @@ class CalibrePluginMCPServer(MCPServer):
         destination_book_ids: dict[str, int] | None = None,
         expected_active_library: str | None = None,
         expected_active_generation: int | None = None,
+        request_id: str = "",
     ) -> dict[str, Any]:
         """Queue a non-switching, hash-verified copy to one UI-allowlisted library."""
         return self._call_mutation(
@@ -778,6 +779,7 @@ class CalibrePluginMCPServer(MCPServer):
                     "book_ids": book_ids,
                     "destination_library": destination_library,
                     "duplicate_policy": duplicate_policy,
+                    "request_id": request_id,
                     "destination_book_ids": destination_book_ids or {},
                 },
                 expected_active_library=expected_active_library,
@@ -795,6 +797,7 @@ class CalibrePluginMCPServer(MCPServer):
         destination_book_ids: dict[str, int] | None = None,
         expected_active_library: str | None = None,
         expected_active_generation: int | None = None,
+        request_id: str = "",
     ) -> dict[str, Any]:
         """Preview or queue verified copy followed by source removal to Calibre trash."""
         return self._call_mutation(
@@ -803,6 +806,7 @@ class CalibrePluginMCPServer(MCPServer):
                 {
                     "book_ids": book_ids,
                     "destination_library": destination_library,
+                    "request_id": request_id,
                     "dry_run": dry_run,
                     "confirmation": confirmation,
                     "duplicate_policy": duplicate_policy,
