@@ -2,11 +2,19 @@
 
 Calibre keeps its database, caches and filesystem state in the GUI process. `python-umcp-calibre` runs an MCP server in that process, so clients use Calibre's APIs and job machinery without opening `metadata.db` from a sidecar.
 
-Version 0.3.5 adds persistent, redacted native task history, including scheduled downloads and automatic email jobs. It provides the released plugin and an older read-only compatibility server. Mutations are tested against exactly Calibre 9.15.0; the plugin hides them on every other Calibre version.
+The current release is [v0.3.6](https://github.com/rcarmo/python-umcp-calibre/releases/tag/v0.3.6): plugin 0.3.6, schema 2 and toolset 11. It provides the plugin and an older read-only compatibility server. Mutations are tested against exactly Calibre 9.15.0; the plugin hides them on every other Calibre version.
 
-## Proposed release 0.3.6 — not deployed
+## Changes in 0.3.6
 
-Copy/move uses Calibre's current cache and library broker rather than extra source/destination handles. Optional durable `request_id` prevents duplicate admission after ambiguous client timeouts: retry the same ID with identical arguments and poll its original job. Unkeyed clients still require reconciliation before retry. Qt stalls return `GUI_DISPATCH_PENDING` without cancelling queued work. See [contention prevention and test limits](docs/contention-prevention-20261205.md). Production changes require separate approval.
+| Change | Effect |
+|---|---|
+| Brokered copy and move | Workers share Calibre's current cache and use `gui.library_broker` for the destination. They no longer open extra source or destination `LibraryDatabase` handles. |
+| Copy/move exclusion | While a bridge copy or move runs, other bridge mutations and imports fail with `ACTIVE_JOB_CONFLICT`. Native Calibre work and external writers are not blocked. |
+| Optional `request_id` | Copy and move admissions can be recorded before dispatch, so a client can retry an ambiguous timeout without starting a second job. |
+| Source recheck before trash | A move retains the source if its metadata, formats, cover or extra files changed after the destination was verified. |
+| Shorter GUI dispatch wait | The bridge waits 10 seconds for the Qt thread, then returns `GUI_DISPATCH_PENDING`. Queued work is not cancelled. |
+
+Version 0.3.5 added persistent native task history; it was not published as a separate GitHub release. See [native task history](docs/native-task-history.md) and [copy/move contention and retries](docs/contention-prevention-20261205.md).
 
 ## Process boundaries
 
@@ -99,8 +107,8 @@ Metadata, format, cover, recipe-schedule, import, deletion, merge, conversion, c
 | `delete_books_mutation` | IDs, dry-run flag, confirmation | Previews, then moves confirmed books to Calibre trash |
 | `merge_duplicates_mutation` | survivor ID, source IDs, confirmation, cover options | Adds missing formats and merges metadata while retaining source records |
 | `convert_book_mutation` | book ID, output format, options, result/export policy | Queues a native Calibre conversion job |
-| `copy_books_to_library_mutation` | IDs, destination alias, duplicate policy, optional destination map | Copies books and verifies destination hashes |
-| `move_books_to_library_mutation` | copy inputs plus dry-run and confirmation | Verifies the copy before moving source books to Calibre trash |
+| `copy_books_to_library_mutation` | IDs, destination alias, duplicate policy, optional destination map, optional `request_id` | Copies books and verifies destination hashes |
+| `move_books_to_library_mutation` | copy inputs plus dry-run, confirmation and optional `request_id` | Verifies the copy and rechecks the source before moving source books to Calibre trash |
 | `save_book_to_disk_mutation` | book ID, configured destination, options, overwrite flag | Queues Calibre's save-to-disk engine |
 | `email_book_mutation` | book ID, configured recipient, existing format | Submits the format through Calibre's configured mail path |
 | `cancel_bridge_job_mutation` | `job_id` | Requests cancellation at the next boundary supported by the native job |
@@ -120,7 +128,9 @@ Save-to-disk options are limited to `template`, `formats`, `save_cover`, `write_
 | Attachment staging | Opt-in root; 1 KiB to 1 GiB files; 60-second to 24-hour expiry; 8 MiB decoded chunks; SHA-256 verification; one-time handles |
 | Export paths | Save and conversion exports must stay below a UI-configured export root |
 | Library aliases | Must match `^[a-z][a-z0-9_-]{0,63}$`; paths are omitted from MCP results |
-| Copy and move | Destinations use configured aliases marked as copy targets; a move trashes sources after verified copying |
+| Copy and move | Destinations use configured aliases marked as copy targets; one bridge copy/move blocks other bridge mutations; a move trashes unchanged sources after verified copying |
+| Request receipts | Optional copy/move `request_id`; owner-only `calibre-umcp-requests.sqlite` in Calibre's configuration directory; records are not expired automatically |
+| GUI dispatch | Bridge calls wait 10 seconds for the Qt thread; `GUI_DISPATCH_PENDING` means the call may still run |
 | Duplicate policies | `reject`, `skip`, `add`, `merge_missing` or `replace`; merge policies require explicit destination IDs |
 | Scheduled news | Only registered `builtin:` or `custom:` URNs; one active job per URN; schedule days use Monday `0` through Sunday `6`; disabling preserves the prior schedule and last-download marker in plugin preferences without changing the recipe, its customisation or library records |
 | E-mail | Recipient and format must already exist in Calibre's mail configuration; automatic conversion is unsupported |
@@ -137,6 +147,23 @@ Save-to-disk options are limited to `template`, `formats`, `save_cover`, `write_
 `content_server_status_readonly()` withholds the URL when the server is stopped, authentication is disabled or a wildcard bind has no advertised host. Its `reason_code` states the failed condition.
 
 Arbitrary recipients, automatic e-mail conversion, public temporary links and device actions are unsupported. The singular `copy_book` and `move_book` methods return explicit failures.
+
+## Retrying copy and move
+
+Use a new `request_id` for each intended copy or move. It may contain 1–128 ASCII letters, digits, `-`, `_`, `.` or `:` and must not contain secrets. A move preview and a move execution need different IDs, because their arguments differ.
+
+After a network timeout or `GUI_DISPATCH_PENDING`, retry with the same ID, arguments and active-library guards:
+
+| Response | Meaning | Client action |
+|---|---|---|
+| Original result or error | The admission has an outcome | Use its job ID, then poll `get_bridge_job_status_readonly()` |
+| `REQUEST_OUTCOME_PENDING` | The admission is stored but has no outcome | Retry the same ID later, or reconcile bridge jobs and libraries |
+| `REQUEST_ID_CONFLICT` | The ID was used with different arguments | Do not reuse the ID |
+| `REQUEST_RECEIPT_UNAVAILABLE` | The receipt could not be stored or completed | Reconcile before deciding whether to retry |
+
+A replay returns the original admission response, not live job status. It also replays errors; a later new attempt needs a new ID. Do not switch to a new ID because a call timed out. Calls without `request_id` remain supported, but a client must reconcile source, destination and bridge jobs before retrying them.
+
+Admissions still pending when Calibre exits remain `REQUEST_OUTCOME_PENDING`; the bridge never replays them. No MCP tool deletes receipts.
 
 ## Build and test
 
@@ -168,7 +195,19 @@ linuxserver/calibre runs its profile as `abc`, so container installs normally us
 s6-setuidgid abc calibre-customize -a "$PROJECT_TMP_ROOT/build/calibre-umcp-plugin.zip"
 ```
 
-Restart or reload Calibre after replacing the ZIP. The plugin starts MCP about one second after initialisation, once the active library is available. The **µMCP Bridge** menu has Status, Configure, Stop and Start commands if automatic startup fails.
+The [v0.3.6 release](https://github.com/rcarmo/python-umcp-calibre/releases/tag/v0.3.6) includes a ZIP built from the same files. Its SHA-256 is `e748856ff217c84b2af53fe1a66d123e3a43eded12ef3d45d4b48c84e6794bd7`.
+
+Restart Calibre after replacing the ZIP. The plugin starts MCP about one second after initialisation, once the active library is available. The **µMCP Bridge** menu has Status, Configure, Stop and Start commands if automatic startup fails.
+
+### Upgrade to 0.3.6
+
+1. Stop clients that submit library mutations. Wait for bridge copy, move, import, conversion and e-mail jobs to finish or reconcile them.
+2. Back up the existing plugin ZIP and plugin settings. A library backup is a separate decision.
+3. Install the new ZIP as the Calibre profile owner, then restart Calibre.
+4. Check `GET /health` for plugin `0.3.6`, schema `2` and toolset `11`.
+5. Reconnect MCP clients and refresh `tools/list`; copy and move should list `request_id`.
+
+The bridge creates `calibre-umcp-requests.sqlite` beside `calibre-umcp-task-history.sqlite` and requires the Calibre user to own it with mode `0600`. It refuses symlinks, hard links, foreign ownership and group or world permission bits. Some network or Btrfs-backed configuration directories ignore the requested mode. If MCP does not start because this new file is too permissive, stop Calibre, confirm the owner and run `chmod 600` on that file only. Do not relax the check or change the directory recursively.
 
 ## Configure network access
 
@@ -213,6 +252,8 @@ Legacy mutator names such as `convert_book`, `copy_book`, `move_book_destructive
 | [Design](docs/design.md) | Implementation choices |
 | [Multiple libraries](docs/multiple-libraries.md) | Alias discovery, brokered reads, switching and duplicate checks |
 | [Calibre 9.15 API map](docs/calibre-9.15-api-map.md) | Audited read and mutation APIs |
+| [Copy/move contention and retries](docs/contention-prevention-20261205.md) | 0.3.6 handle changes, request receipts, tests and limits |
+| [Native task history](docs/native-task-history.md) | Captured Calibre jobs, redaction and retention |
 | [Plugin README](plugins/README.md) | ZIP contents and container installation |
 
 The project is released under the [MIT licence](LICENSE).

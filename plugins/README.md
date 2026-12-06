@@ -8,19 +8,21 @@ This Interface Action plugin runs `umcp.MCPServer` inside the Calibre GUI proces
 make build
 ```
 
-The resulting `<resolved PROJECT_TMP_ROOT>/build/calibre-umcp-plugin.zip` contains the plugin package files (`__init__.py`, `bridge.py`, `config.py`, `mcp.py`, `ui.py` and `task_history.py`), Calibre's `plugin-import-name-calibre_umcp_plugin.txt` namespace marker, and `umcp.py` plus `umcp_shared.py`. The last two are copied from the canonical runtime under `src/calibre_umcp` during packaging and removed from the plugin source directory afterwards.
+The resulting `<resolved PROJECT_TMP_ROOT>/build/calibre-umcp-plugin.zip` contains the plugin package files (`__init__.py`, `bridge.py`, `config.py`, `mcp.py`, `ui.py`, `task_history.py` and `request_receipts.py`), Calibre's `plugin-import-name-calibre_umcp_plugin.txt` namespace marker, and `umcp.py` plus `umcp_shared.py`. The last two are copied from the canonical runtime under `src/calibre_umcp` during packaging and removed from the plugin source directory afterwards.
 
 ## Installing In A Container
 
 linuxserver/calibre runs the profile as `abc`, so install the ZIP with matching ownership:
 
 ```sh
-s6-setuidgid abc calibre-customize -a plugins/calibre-umcp-plugin.zip
+s6-setuidgid abc calibre-customize -a "$PROJECT_TMP_ROOT/build/calibre-umcp-plugin.zip"
 ```
 
-Restart or reload Calibre. The plugin tries to start MCP about a second after initialisation, once it can resolve the active library. If that does not happen -- usually because the bind or token settings still need fixing -- the `µMCP Bridge` menu exposes Status, Configure, Stop and Start actions for a manual retry.
+Restart Calibre. The plugin tries to start MCP about a second after initialisation, once it can resolve the active library. If that does not happen -- usually because the bind or token settings still need fixing -- the `µMCP Bridge` menu exposes Status, Configure, Stop and Start actions for a manual retry.
 
-For installations without a checkout, `plugins/install-from-gitea.sh` fetches the eight source files, adds the Calibre namespace marker, builds `<resolved PROJECT_TMP_ROOT>/build/calibre-umcp-plugin.zip` and installs it with `calibre-customize`. Despite the script name, its default `SOURCE_BASE` points at the repository's raw GitHub URL unless you override it.
+After an upgrade, check `GET /health` for the expected plugin, schema and toolset versions. Version 0.3.6 reports schema 2 and toolset 11.
+
+For installations without a checkout, `plugins/install-from-gitea.sh` fetches the nine source files, adds the Calibre namespace marker, builds `<resolved PROJECT_TMP_ROOT>/build/calibre-umcp-plugin.zip` and installs it with `calibre-customize`. Despite the script name, its default `SOURCE_BASE` points at the repository's raw GitHub URL unless you override it.
 
 Override `SOURCE_BASE`, `CALIBRE_USER` or `CALIBRE_GROUP` when needed. The script accepts `PROJECT_TMP_BASE` (appending `/calibre-umcp`) and a compatible explicit `PROJECT_TMP_ROOT`; both must agree when supplied. CI falls back through `RUNNER_TEMP`, the original `TMPDIR`, and system temp, while local use prefers `/workspace/tmp` and then system temp. `WORK` and `OUT` may only select paths within the resolved `runs/` and `build/` hierarchy.
 
@@ -61,6 +63,14 @@ GUI signals and a one-second timer capture jobs while the bridge runs. History i
 
 Task identifiers are separate from bridge job identifiers. A bridge link requires an explicit object identity match. Completed task status does not establish SMTP acceptance or Kindle delivery. Logs removed before observation cannot be recovered; no book association is inferred from descriptions. Protocol transcript lines, credentials, recipients and paths are redacted before persistence.
 
+## Copy And Move Request Receipts
+
+`copy_books_to_library_mutation` and `move_books_to_library_mutation` accept an optional `request_id`. The bridge stores the ID, a hash of the arguments and the admission response in `calibre-umcp-requests.sqlite` before it dispatches work to the GUI thread. Retrying the same ID and arguments returns the original admission response, so an ambiguous timeout does not start a second job. The README describes the [client retry rules](../README.md#retrying-copy-and-move).
+
+The receipt database lives in Calibre's configuration directory. The Calibre user must own it, it must have one link and its mode must be `0600`; otherwise MCP does not start. Some network or Btrfs-backed configuration directories ignore the requested mode. Stop Calibre, verify ownership and tighten only that file with `chmod 600`. Receipts are not expired automatically.
+
+While a bridge copy or move runs, other bridge mutations and imports return `ACTIVE_JOB_CONFLICT`. Bridge calls wait 10 seconds for the GUI thread and then return `GUI_DISPATCH_PENDING`; the queued operation may still run.
+
 ## Attachment Staging
 
 Attachment transfer is separate from arbitrary filesystem access. In **Configure bridge**, set an **Attachment staging root** (normally below a configured import root), maximum attachment size and expiry. The UI permits 1 byte–1 GiB attachments and expiries from 60 seconds to 24 hours. Each decoded base64 chunk is limited to 8 MiB.
@@ -95,4 +105,4 @@ Import and replacement paths are confined to configured roots. Attachment stagin
 
 `content_server_status_readonly()` reports only an existing authenticated content-server base URL, and only when the server is running on a concrete advertised host. Wildcard binds, disabled auth and temporary public links stay out of scope.
 
-Permanent deletion, arbitrary recipients, implicit e-mail conversion, public temporary links and device actions are unavailable. Moves use Calibre trash only after a verified copy. The obsolete singular copy and move methods are rejected, and the older `/rpc` helper in `bridge.py` is not the published plugin endpoint.
+Permanent deletion, arbitrary recipients, implicit e-mail conversion, public temporary links and device actions are unavailable. Moves use Calibre trash only after a verified copy and a source recheck. The obsolete singular copy and move methods are rejected, and the older `/rpc` helper in `bridge.py` is not the published plugin endpoint.
