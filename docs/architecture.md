@@ -22,12 +22,14 @@ The server listens on `127.0.0.1:9000` unless configured otherwise. A non-loopba
 
 ## GUI Thread And Job Boundaries
 
-µMCP handles HTTP on worker threads, but Calibre database calls, Qt objects and Interface Action state belong on the GUI thread. The bridge therefore serialises incoming work and dispatches one operation at a time back onto the GUI thread before touching `gui.current_db`.
+µMCP handles HTTP on worker threads, but Calibre database calls, Qt objects and Interface Action state belong on the GUI thread. The bridge therefore serialises incoming work and dispatches one operation at a time back onto the GUI thread before touching `gui.current_db`. A caller waits up to 10 seconds for that dispatch. `GUI_DISPATCH_PENDING` reports that the operation is still queued and may run later; the bridge does not cancel it.
 
 Short mutations stay synchronous on that GUI-thread path: metadata updates, format add/remove, cover replace/remove, duplicate merge and trash deletion. They are intentionally not cancellable once the database call starts. Longer work uses native Calibre jobs instead:
 
 * conversion goes through Calibre's JobManager worker path;
 * import, copy/move, save-to-disk and e-mail use `ThreadedJob`.
+
+Copy and move share `gui.current_db` and obtain the destination from `gui.library_broker`, matching Calibre's own Copy To Library action. While one runs, other bridge mutations and imports are refused. Export and e-mail workers still open their own library readers.
 
 Bridge records mirror native progress, cancellation and terminal errors without modifying Calibre's own job objects. That matters most for cancellation: the bridge reports the next safe boundary truthfully, which means a killed copy or move can still surface as partial destination work with the source retained.
 
